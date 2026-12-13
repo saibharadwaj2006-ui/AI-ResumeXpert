@@ -1,296 +1,353 @@
 """
-Step 4: ATS Score Calculator
-==============================
-Calculates an Applicant Tracking System (ATS) compatibility score.
+Weighted Hybrid ATS Scoring Engine
+===================================
+Evaluates a Resume specifically against a target Job Description (JD)
+using a transparent Weighted Hybrid Formula (Total = 100 points):
 
-ATS systems automatically screen resumes. This module simulates
-what an ATS looks for and scores accordingly.
-
-Scoring Breakdown (Total: 100 points):
-  - Skills Match:        30 points
-  - Section Presence:    25 points
-  - Keyword Density:     20 points
-  - Resume Length:       15 points
-  - Formatting Quality:  10 points
+  1. 70% — Job Description (JD) Alignment Score (70 pts max)
+       - Keyword & Skill Overlap:      45 pts (45%)
+       - Role & Responsibility Match:  25 pts (25%)
+  2. 30% — Resume Formatting & Section Completeness (30 pts max)
+       - Essential Sections:           12 pts
+       - Measurable Impact Metrics:     7 pts
+       - Bullet Point Structure:        5 pts
+       - Optimal Length & Contact Info: 6 pts
 """
 
+import math
 import re
-from typing import Dict, List
+from collections import Counter
+from typing import Dict, List, Optional
+
+from .skill_analyzer import (
+    STOPWORDS,
+    compare_resume_and_jd_skills,
+    detect_resume_sections,
+)
 
 
-# ─── ATS Keywords that most systems look for ─────────────────────────────────
-ATS_POWER_KEYWORDS = [
-    # Action verbs
-    "developed", "implemented", "designed", "built", "created", "managed",
-    "led", "optimized", "improved", "increased", "reduced", "achieved",
-    "delivered", "launched", "maintained", "collaborated", "architected",
-    "automated", "deployed", "integrated", "analyzed", "engineered",
-    
-    # Quantifiers (ATS loves metrics)
-    "%", "percent", "million", "thousand", "users", "revenue", "performance",
-    
-    # Professional terms
-    "cross-functional", "stakeholder", "agile", "scrum", "roadmap",
-    "scalable", "production", "enterprise", "end-to-end"
-]
+ROLE_ACTION_VERBS = {
+    "architected", "automated", "built", "collaborated", "created", "delivered",
+    "deployed", "designed", "developed", "engineered", "executed", "implemented",
+    "improved", "increased", "integrated", "launched", "led", "maintained",
+    "managed", "mentored", "migrated", "optimized", "orchestrated", "owned",
+    "reduced", "refactored", "scaled", "shipped", "spearheaded", "tested",
+}
 
 
-def score_skills(skills_list: List[str]) -> Dict:
+def _tokenize_for_similarity(text: str) -> List[str]:
+    """Tokenize text into meaningful lowercase terms for TF-IDF similarity."""
+    tokens = re.findall(r"[a-zA-Z][a-zA-Z0-9+#.-]{1,}", (text or "").lower())
+    return [t.strip(".-") for t in tokens if len(t) > 2 and t not in STOPWORDS]
+
+
+def _compute_tfidf_cosine(text_a: str, text_b: str) -> float:
+    """Compute smoothed TF-IDF cosine similarity (0.0 to 1.0) between two texts."""
+    tokens_a = _tokenize_for_similarity(text_a)
+    tokens_b = _tokenize_for_similarity(text_b)
+    if not tokens_a or not tokens_b:
+        return 0.0
+
+    docs = [tokens_a, tokens_b]
+    n_docs = len(docs)
+    df: Counter = Counter()
+    for doc in docs:
+        df.update(set(doc))
+
+    idf = {term: math.log((1.0 + n_docs) / (1.0 + freq)) + 1.0 for term, freq in df.items()}
+
+    def _vec(tokens: List[str]) -> Dict[str, float]:
+        counts = Counter(tokens)
+        total = len(tokens)
+        return {t: (c / total) * idf[t] for t, c in counts.items()}
+
+    va = _vec(tokens_a)
+    vb = _vec(tokens_b)
+
+    common = set(va.keys()) & set(vb.keys())
+    dot = sum(va[t] * vb[t] for t in common)
+    mag_a = math.sqrt(sum(v * v for v in va.values()))
+    mag_b = math.sqrt(sum(v * v for v in vb.values()))
+    if mag_a == 0.0 or mag_b == 0.0:
+        return 0.0
+    return dot / (mag_a * mag_b)
+
+
+def score_keyword_and_skill_overlap(comparison: Dict) -> Dict:
     """
-    Score based on number and quality of skills. (30 points max)
-    
-    Scoring:
-    - 0 skills:     0 pts
-    - 1-5 skills:   10 pts
-    - 6-10 skills:  18 pts
-    - 11-15 skills: 24 pts
-    - 16+ skills:   30 pts
+    45% of Total ATS Score (45 points max).
+    Combines JD cataloged skill overlap (weighted 70%) and JD domain keyword
+    overlap (weighted 30%). Falls back to domain keywords if JD lists few skills.
     """
-    count = len(skills_list)
-    
-    if count == 0:
-        score = 0
-    elif count <= 5:
-        score = 10
-    elif count <= 10:
-        score = 18
-    elif count <= 15:
-        score = 24
+    matched_skills = comparison.get("matched_skills", [])
+    missing_skills = comparison.get("missing_skills", [])
+    total_jd_skills = len(matched_skills) + len(missing_skills)
+
+    matched_kw = comparison.get("matched_keywords", [])
+    missing_kw = comparison.get("missing_keywords", [])
+    total_jd_kw = len(matched_kw) + len(missing_kw)
+
+    skill_ratio = (len(matched_skills) / total_jd_skills) if total_jd_skills > 0 else None
+    kw_ratio = (len(matched_kw) / total_jd_kw) if total_jd_kw > 0 else 0.0
+
+    if skill_ratio is not None and total_jd_kw > 0:
+        combined_ratio = (0.70 * skill_ratio) + (0.30 * kw_ratio)
+    elif skill_ratio is not None:
+        combined_ratio = skill_ratio
     else:
-        score = 30
-    
+        combined_ratio = kw_ratio
+
+    overlap_pct = round(combined_ratio * 100, 1)
+    score = round(min(max(combined_ratio * 45.0, 0.0), 45.0), 1)
+
     return {
-        'score': score,
-        'max': 30,
-        'skills_found': count,
-        'feedback': f"Found {count} skills. {'Great!' if count >= 15 else 'Add more technical skills.' if count < 10 else 'Good coverage.'}"
+        "score": score,
+        "max": 45,
+        "overlap_pct": overlap_pct,
+        "matched_skills_count": len(matched_skills),
+        "total_jd_skills": total_jd_skills,
+        "matched_keywords_count": len(matched_kw),
+        "total_jd_keywords": total_jd_kw,
+        "feedback": (
+            f"Matched {len(matched_skills)}/{total_jd_skills} JD skills and "
+            f"{len(matched_kw)}/{total_jd_kw} domain keywords ({overlap_pct}% overlap)."
+        ),
     }
 
 
-def score_sections(sections_present: Dict) -> Dict:
+def score_role_and_responsibility_match(
+    resume_text: str, job_description: str, comparison: Dict
+) -> Dict:
     """
-    Score based on presence of standard resume sections. (25 points max)
-    
-    Each section is weighted by ATS importance:
-    - Contact Info: 5 pts (critical)
-    - Experience:   7 pts (most important)
-    - Education:    5 pts (required)
-    - Skills:       4 pts (key for ATS)
-    - Summary:      2 pts (recommended)
-    - Projects:     1 pt
-    - Certs:        1 pt
+    25% of Total ATS Score (25 points max).
+    Evaluates:
+      - Semantic/lexical alignment via smoothed TF-IDF cosine similarity (13 pts)
+      - Target role title & domain token match (6 pts)
+      - Action verb & responsibility alignment (6 pts)
     """
-    weights = {
-        'contact_info': 5,
-        'experience_work': 7,
-        'education': 5,
-        'skills_section': 4,
-        'summary_objective': 2,
-        'projects': 1,
-        'certifications': 1,
-        'achievements': 0  # bonus
-    }
-    
-    total_score = 0
-    section_details = {}
-    
-    for section, present in sections_present.items():
-        points = weights.get(section, 0) if present else 0
-        total_score += points
-        section_details[section] = {
-            'present': present,
-            'points': points,
-            'max': weights.get(section, 0)
-        }
-    
-    # Cap at 25
-    total_score = min(total_score, 25)
-    
-    missing_critical = [
-        s for s, p in sections_present.items()
-        if not p and weights.get(s, 0) >= 4
-    ]
-    
-    return {
-        'score': total_score,
-        'max': 25,
-        'section_details': section_details,
-        'missing_critical': missing_critical,
-        'feedback': f"Found {sum(1 for p in sections_present.values() if p)}/{len(sections_present)} sections."
-    }
+    # 1. TF-IDF cosine similarity (typical strong resume-JD overlap sits around 0.25-0.65)
+    cosine_sim = _compute_tfidf_cosine(resume_text, job_description)
+    # Scale smoothly so >= 0.55 cosine gets full 13 points
+    sim_ratio = min(cosine_sim / 0.55, 1.0)
+    similarity_pts = round(sim_ratio * 13.0, 1)
 
-
-def score_keyword_density(resume_text: str) -> Dict:
-    """
-    Score ATS power keyword density. (20 points max)
-    
-    More action verbs and measurable results = better ATS score.
-    """
-    text_lower = resume_text.lower()
-    words = text_lower.split()
-    total_words = len(words)
-    
-    if total_words == 0:
-        return {'score': 0, 'max': 20, 'keywords_found': 0, 'feedback': 'No text found'}
-    
-    found_keywords = [kw for kw in ATS_POWER_KEYWORDS if kw in text_lower]
-    keyword_count = len(found_keywords)
-    
-    # Check for quantified achievements (numbers in context)
-    has_metrics = bool(re.search(r'\d+[\s]*(%|percent|users|customers|million|k\b)', text_lower))
-    
-    # Score calculation
-    base_score = min(keyword_count * 1.2, 16)  # up to 16 pts
-    metrics_bonus = 4 if has_metrics else 0
-    total = min(int(base_score + metrics_bonus), 20)
-    
-    return {
-        'score': total,
-        'max': 20,
-        'keywords_found': keyword_count,
-        'has_metrics': has_metrics,
-        'sample_keywords': found_keywords[:8],
-        'feedback': (
-            f"Found {keyword_count} power keywords. "
-            f"{'✓ Quantified achievements detected!' if has_metrics else 'Add metrics (%, numbers, users) to boost score.'}"
-        )
-    }
-
-
-def score_resume_length(resume_text: str) -> Dict:
-    """
-    Score based on resume length. (15 points max)
-    
-    ATS ideal: 400-800 words (1-2 pages).
-    Too short = lacking detail. Too long = likely filtered.
-    """
-    words = len(resume_text.split())
-    
-    if words < 100:
-        score, feedback = 3, f"Too short ({words} words). Aim for 400-800 words."
-    elif words < 300:
-        score, feedback = 7, f"Somewhat short ({words} words). Expand your experience descriptions."
-    elif words <= 800:
-        score, feedback = 15, f"Excellent length ({words} words). ATS-friendly!"
-    elif words <= 1200:
-        score, feedback = 10, f"Slightly long ({words} words). Consider condensing to 2 pages."
+    # 2. Role title / opening JD tokens match (6 pts)
+    role_tokens = comparison.get("jd_requirements", {}).get("role_tokens", [])
+    resume_lower = (resume_text or "").lower()
+    if role_tokens:
+        matched_role_tokens = [
+            tok for tok in role_tokens
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", resume_lower)
+        ]
+        role_ratio = len(matched_role_tokens) / len(role_tokens)
     else:
-        score, feedback = 5, f"Too long ({words} words). ATS may truncate. Aim for max 2 pages."
-    
+        matched_role_tokens = []
+        role_ratio = 0.5
+    role_pts = round(min(role_ratio / 0.65, 1.0) * 6.0, 1)
+
+    # 3. Action verbs & responsibility alignment (6 pts)
+    jd_lower = (job_description or "").lower()
+    jd_verbs = {v for v in ROLE_ACTION_VERBS if re.search(rf"\b{v}\b", jd_lower)}
+    resume_verbs = {v for v in ROLE_ACTION_VERBS if re.search(rf"\b{v}\b", resume_lower)}
+    if jd_verbs:
+        verb_overlap = len(jd_verbs & resume_verbs) / len(jd_verbs)
+        verb_pts = round(min(verb_overlap / 0.70, 1.0) * 6.0, 1)
+    else:
+        # Fallback to overall action-verb richness on resume
+        verb_pts = round(min(len(resume_verbs) / 6.0, 1.0) * 6.0, 1)
+
+    total_role_score = round(min(similarity_pts + role_pts + verb_pts, 25.0), 1)
+
     return {
-        'score': score,
-        'max': 15,
-        'word_count': words,
-        'feedback': feedback
+        "score": total_role_score,
+        "max": 25,
+        "cosine_similarity": round(cosine_sim * 100, 1),
+        "similarity_points": similarity_pts,
+        "role_title_points": role_pts,
+        "action_verb_points": verb_pts,
+        "matched_role_terms": matched_role_tokens[:8],
+        "resume_action_verbs_count": len(resume_verbs),
+        "feedback": (
+            f"TF-IDF role alignment {round(cosine_sim * 100, 1)}% · "
+            f"{len(resume_verbs)} impact action verbs detected."
+        ),
     }
 
 
-def score_formatting(resume_text: str, sections_present: Dict) -> Dict:
+def score_formatting_and_completeness(
+    resume_text: str, sections_present: Optional[Dict[str, bool]] = None
+) -> Dict:
     """
-    Score formatting quality. (10 points max)
-    
-    Checks for:
-    - Consistent date formats
-    - Email address present
-    - Phone number present
-    - LinkedIn/GitHub URLs
-    - Bullet point usage
+    30% of Total ATS Score (30 points max).
+    Audits:
+      - Essential Resume Sections (12 pts): Contact (2.5), Experience/Projects (3.5),
+        Skills (2.5), Education (2.5), Summary (1.0)
+      - Measurable Metrics & Numbers (7 pts)
+      - Bullet Point Structure (5 pts)
+      - Optimal Length & Contact Details (6 pts)
     """
-    score = 0
-    checks = {}
-    
-    # Email check (2 pts)
-    has_email = bool(re.search(r'\b[\w._%+-]+@[\w.-]+\.[a-z]{2,}\b', resume_text, re.I))
-    checks['email'] = has_email
-    score += 2 if has_email else 0
-    
-    # Phone check (2 pts)
-    has_phone = bool(re.search(r'(\+?\d[\d\s\-()]{8,}\d)', resume_text))
-    checks['phone'] = has_phone
-    score += 2 if has_phone else 0
-    
-    # LinkedIn/GitHub (2 pts)
-    has_profile = bool(re.search(r'(linkedin\.com|github\.com|gitlab\.com)', resume_text, re.I))
-    checks['professional_profile'] = has_profile
-    score += 2 if has_profile else 0
-    
-    # Dates present (2 pts)
-    has_dates = bool(re.search(r'\b(20\d{2}|19\d{2}|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b', resume_text, re.I))
-    checks['dates'] = has_dates
-    score += 2 if has_dates else 0
-    
-    # Multiple sections (2 pts)
-    section_count = sum(1 for v in sections_present.values() if v)
-    checks['multiple_sections'] = section_count >= 4
-    score += 2 if section_count >= 4 else 0
-    
-    return {
-        'score': min(score, 10),
-        'max': 10,
-        'checks': checks,
-        'feedback': f"Passed {sum(1 for v in checks.values() if v)}/{len(checks)} formatting checks."
-    }
+    if sections_present is None:
+        sections_present = detect_resume_sections(resume_text)
 
+    # 1. Essential Sections (12 pts max)
+    has_exp_or_proj = sections_present.get("experience_work") or sections_present.get("projects")
+    section_score = 0.0
+    section_score += 2.5 if sections_present.get("contact_info") else 0.0
+    section_score += 3.5 if has_exp_or_proj else 0.0
+    section_score += 2.5 if sections_present.get("skills_section") else 0.0
+    section_score += 2.5 if sections_present.get("education") else 0.0
+    section_score += 1.0 if sections_present.get("summary_objective") else 0.0
+    section_score = round(min(section_score, 12.0), 1)
 
-def calculate_ats_score(resume_text: str, skills_data: Dict, sections_data: Dict) -> Dict:
-    """
-    Main ATS scoring function. Combines all sub-scores.
-    
-    Args:
-        resume_text: Full resume text
-        skills_data: Output from skill_analyzer.detect_skills()
-        sections_data: Output from skill_analyzer.detect_resume_sections()
-    
-    Returns:
-        dict: Complete ATS analysis with total score and breakdown
-    """
-    # Calculate each component
-    skills_score = score_skills(skills_data.get('all_skills', []))
-    sections_score = score_sections(sections_data)
-    keyword_score = score_keyword_density(resume_text)
-    length_score = score_resume_length(resume_text)
-    format_score = score_formatting(resume_text, sections_data)
-    
-    # Total score
-    total = (
-        skills_score['score'] +
-        sections_score['score'] +
-        keyword_score['score'] +
-        length_score['score'] +
-        format_score['score']
+    # 2. Measurable Metrics / Quantified Achievements (7 pts max)
+    metric_matches = re.findall(
+        r"(\d+(?:\.\d+)?\s*%|\$\s*\d[\d,]*(?:\.\d+)?[kKmMbB]?|\b\d+(?:\.\d+)?\s*(?:x|ms|sec|hours|days|users|customers|clients|requests|million|billion|k\+?)\b)",
+        resume_text or "",
+        re.I,
     )
-    
-    # Grade assignment
-    if total >= 85:
-        grade, grade_label = 'A', 'Excellent'
-    elif total >= 70:
-        grade, grade_label = 'B', 'Good'
-    elif total >= 55:
-        grade, grade_label = 'C', 'Fair'
-    elif total >= 40:
-        grade, grade_label = 'D', 'Needs Work'
+    metric_count = len(metric_matches)
+    if metric_count >= 5:
+        metrics_score = 7.0
+    elif metric_count >= 3:
+        metrics_score = 5.5
+    elif metric_count >= 1:
+        metrics_score = 3.5
     else:
-        grade, grade_label = 'F', 'Poor'
-    
-    # Overall feedback
-    if total >= 80:
-        overall_feedback = "Your resume is well-optimized for ATS systems."
-    elif total >= 60:
-        overall_feedback = "Good resume, some improvements will boost your ATS score significantly."
+        metrics_score = 0.0
+
+    # 3. Bullet Point Structure (5 pts max)
+    lines = [ln.strip() for ln in (resume_text or "").splitlines() if ln.strip()]
+    bullet_lines = [
+        ln for ln in lines if re.match(r"^[-*•●▪◦]\s+\S+", ln)
+    ]
+    bullet_count = len(bullet_lines)
+    if bullet_count >= 8:
+        bullet_score = 5.0
+    elif bullet_count >= 4:
+        bullet_score = 3.5
+    elif bullet_count >= 1:
+        bullet_score = 2.0
     else:
-        overall_feedback = "Your resume needs optimization to pass ATS screening effectively."
-    
+        bullet_score = 0.5  # minimal baseline if paragraph-only
+
+    # 4. Optimal Length & Contact Completeness (6 pts max)
+    word_count = len((resume_text or "").split())
+    if 300 <= word_count <= 900:
+        length_pts = 3.0
+        length_status = f"Optimal ({word_count} words)"
+    elif 180 <= word_count < 300 or 900 < word_count <= 1250:
+        length_pts = 2.0
+        length_status = f"Acceptable ({word_count} words)"
+    else:
+        length_pts = 1.0
+        length_status = f"{'Too brief' if word_count < 180 else 'Too lengthy'} ({word_count} words)"
+
+    has_email = bool(re.search(r"\b[\w._%+-]+@[\w.-]+\.[a-z]{2,}\b", resume_text or "", re.I))
+    has_phone = bool(re.search(r"(\+?\d[\d\s\-().]{7,}\d)", resume_text or ""))
+    has_profile = bool(re.search(r"(linkedin\.com|github\.com|gitlab\.com)", resume_text or "", re.I))
+    contact_pts = (1.0 if has_email else 0.0) + (1.0 if has_phone else 0.0) + (1.0 if has_profile else 0.0)
+
+    length_and_contact_score = round(length_pts + contact_pts, 1)
+    total_formatting = round(
+        min(section_score + metrics_score + bullet_score + length_and_contact_score, 30.0), 1
+    )
+
+    checklist = [
+        {"label": "Contact Info (Email / Phone / Profile)", "passed": has_email and (has_phone or has_profile), "detail": "Email & phone/profile verified" if has_email else "Missing email or profile URL"},
+        {"label": "Professional Summary / Objective", "passed": bool(sections_present.get("summary_objective")), "detail": "Present" if sections_present.get("summary_objective") else "Missing dedicated summary"},
+        {"label": "Experience / Projects Section", "passed": bool(has_exp_or_proj), "detail": "Present" if has_exp_or_proj else "Missing experience or projects header"},
+        {"label": "Dedicated Skills Section", "passed": bool(sections_present.get("skills_section")), "detail": "Present" if sections_present.get("skills_section") else "Add a clear Skills header"},
+        {"label": "Education Section", "passed": bool(sections_present.get("education")), "detail": "Present" if sections_present.get("education") else "Missing education header"},
+        {"label": "Quantified Impact Metrics", "passed": metric_count >= 2, "detail": f"{metric_count} measurable metrics detected" if metric_count else "Add %, $, or scale numbers"},
+        {"label": "Structured Bullet Points", "passed": bullet_count >= 4, "detail": f"{bullet_count} bullet points detected" if bullet_count else "Use concise bullet points"},
+        {"label": "Optimal Resume Length (300–900 words)", "passed": 300 <= word_count <= 900, "detail": length_status},
+    ]
+
+    passed_count = sum(1 for item in checklist if item["passed"])
+
     return {
-        'total_score': total,
-        'max_score': 100,
-        'grade': grade,
-        'grade_label': grade_label,
-        'overall_feedback': overall_feedback,
-        'breakdown': {
-            'skills': skills_score,
-            'sections': sections_score,
-            'keywords': keyword_score,
-            'length': length_score,
-            'formatting': format_score,
-        }
+        "score": total_formatting,
+        "max": 30,
+        "section_score": section_score,
+        "metrics_score": metrics_score,
+        "bullet_score": bullet_score,
+        "length_and_contact_score": length_and_contact_score,
+        "word_count": word_count,
+        "metric_count": metric_count,
+        "bullet_count": bullet_count,
+        "checklist": checklist,
+        "passed_checks": passed_count,
+        "total_checks": len(checklist),
+        "feedback": (
+            f"Passed {passed_count}/{len(checklist)} formatting & completeness checks "
+            f"({word_count} words, {metric_count} quantified metrics)."
+        ),
+    }
+
+
+def calculate_ats_score(
+    resume_text: str,
+    job_description: str = "",
+    skills_comparison: Optional[Dict] = None,
+    sections_data: Optional[Dict[str, bool]] = None,
+) -> Dict:
+    """
+    Main Weighted Hybrid ATS Scoring entrypoint.
+    Total Score = JD Alignment (70%) + Formatting & Completeness (30%).
+    """
+    if skills_comparison is None:
+        skills_comparison = compare_resume_and_jd_skills(resume_text, job_description)
+    if sections_data is None:
+        sections_data = detect_resume_sections(resume_text)
+
+    keyword_overlap = score_keyword_and_skill_overlap(skills_comparison)
+    role_match = score_role_and_responsibility_match(
+        resume_text, job_description, skills_comparison
+    )
+    formatting = score_formatting_and_completeness(resume_text, sections_data)
+
+    jd_match_score = round(min(keyword_overlap["score"] + role_match["score"], 70.0), 1)
+    formatting_score = formatting["score"]
+    total_score = round(min(jd_match_score + formatting_score, 100.0), 1)
+
+    if total_score >= 85:
+        grade, grade_label = "A", "Excellent Match"
+        overall_feedback = "Strong alignment with the target job description and clean ATS formatting."
+    elif total_score >= 70:
+        grade, grade_label = "B", "Good Match"
+        overall_feedback = "Solid baseline alignment; addressing the top missing JD keywords will boost ranking."
+    elif total_score >= 55:
+        grade, grade_label = "C", "Moderate Match"
+        overall_feedback = "Partial JD alignment; tailor your summary, bullets, and missing technical skills."
+    elif total_score >= 40:
+        grade, grade_label = "D", "Needs Tailoring"
+        overall_feedback = "Significant keyword or formatting gaps relative to this Job Description."
+    else:
+        grade, grade_label = "F", "Low Match"
+        overall_feedback = "Resume requires substantial tailoring to align with this Job Description."
+
+    return {
+        "total_score": total_score,
+        "max_score": 100,
+        "grade": grade,
+        "grade_label": grade_label,
+        "overall_feedback": overall_feedback,
+        "jd_match_score": jd_match_score,
+        "jd_match_max": 70,
+        "keyword_overlap_score": keyword_overlap["score"],
+        "keyword_overlap_max": 45,
+        "role_match_score": role_match["score"],
+        "role_match_max": 25,
+        "formatting_score": formatting_score,
+        "formatting_max": 30,
+        "matched_skills": skills_comparison.get("matched_skills", []),
+        "missing_skills": skills_comparison.get("missing_skills", []),
+        "missing_skills_detailed": skills_comparison.get("missing_skills_detailed", []),
+        "matched_keywords": skills_comparison.get("matched_keywords", []),
+        "missing_keywords": skills_comparison.get("missing_keywords", []),
+        "breakdown": {
+            "keyword_overlap": keyword_overlap,
+            "role_match": role_match,
+            "formatting": formatting,
+        },
     }

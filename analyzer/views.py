@@ -1,208 +1,329 @@
 """
-Step 7: Django Views
-======================
-Handles all HTTP requests for the Resume Analyzer.
-Each view function corresponds to a URL endpoint.
+Django Views for AI-ResumeXpert (v2.0)
+======================================
+Handles multi-format (.pdf / .docx) resume ingestion, strict rule-based
+resume verification, mandatory Job Description alignment, hybrid ATS scoring,
+Dual-Source RAG + Gemini coaching, and history management.
 """
 
 import json
 import os
-from django.shortcuts import render, get_object_or_404, redirect
-from django.http import JsonResponse
-from django.views.decorators.csrf import csrf_exempt
 from django.contrib import messages
+from django.http import JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
 
-from .models import Resume
-from .pdf_extractor import extract_resume_text
-from .skill_analyzer import detect_skills, detect_resume_sections, get_missing_skills_suggestions
+from .ai_generator import generate_jd_tailored_coaching
 from .ats_scorer import calculate_ats_score
-from .rag_pipeline import ResumeRAGPipeline
-from .ai_generator import generate_resume_suggestions, generate_interview_questions
+from .models import Resume
+from .pdf_extractor import (
+    ALLOWED_EXTENSIONS,
+    INVALID_RESUME_MESSAGE,
+    extract_resume_text,
+    validate_is_resume,
+)
+from .rag_pipeline import DualContextRAGPipeline
+from .skill_analyzer import compare_resume_and_jd_skills, detect_resume_sections
+
+
+def _render_home_with_error(request, error_text: str, job_description: str = ""):
+    """Render home.html with a prominent inline validation error and preserved JD text."""
+    recent_resumes = Resume.objects.filter(status="completed").order_by("-uploaded_at")[:5]
+    return render(
+        request,
+        "analyzer/home.html",
+        {
+            "recent_resumes": recent_resumes,
+            "error_banner": error_text,
+            "job_description_value": job_description,
+        },
+        status=400,
+    )
+
+
+def _cleanup_temp_upload(uploaded_file):
+    """Ensure any temporary file on disk from Django upload handling is removed on failure."""
+    try:
+        if hasattr(uploaded_file, "temporary_file_path"):
+            temp_path = uploaded_file.temporary_file_path()
+            if temp_path and os.path.exists(temp_path):
+                uploaded_file.close()
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+    except Exception:
+        pass
 
 
 def home(request):
     """
-    Home page: Show upload form and recent resumes.
-    GET: Show the upload form
-    POST: Handle file upload → redirect to results
+    Home page:
+      GET  -> Show upload form (.pdf/.docx) + mandatory JD input + recent analyses
+      POST -> Validate format, JD, and resume authenticity -> score & coach -> results
     """
-    if request.method == 'POST':
-        # ── Step 1: Validate uploaded file ────────────────────────────────
-        if 'resume_file' not in request.FILES:
-            messages.error(request, 'Please select a PDF file to upload.')
-            return redirect('home')
-        
-        uploaded_file = request.FILES['resume_file']
-        
-        # Validate file type
-        if not uploaded_file.name.lower().endswith('.pdf'):
-            messages.error(request, 'Only PDF files are accepted.')
-            return redirect('home')
-        
-        # Validate file size (10MB max)
+    if request.method == "POST":
+        job_description = request.POST.get("job_description", "").strip()
+        uploaded_file = request.FILES.get("resume_file")
+
+        # ── Step 1: Validate uploaded file presence, extension & size ──────
+        if not uploaded_file:
+            return _render_home_with_error(
+                request,
+                "Please select a resume file (.pdf or .docx) to upload.",
+                job_description,
+            )
+
+        ext = os.path.splitext(uploaded_file.name.lower())[1]
+        if ext not in ALLOWED_EXTENSIONS:
+            _cleanup_temp_upload(uploaded_file)
+            return _render_home_with_error(
+                request,
+                "Unsupported file format. Only PDF (.pdf) and Microsoft Word (.docx) files are accepted.",
+                job_description,
+            )
+
         if uploaded_file.size > 10 * 1024 * 1024:
-            messages.error(request, 'File too large. Maximum size is 10MB.')
-            return redirect('home')
-        
-        # ── Step 2: Save to database ───────────────────────────────────────
+            _cleanup_temp_upload(uploaded_file)
+            return _render_home_with_error(
+                request,
+                "File is too large. Maximum allowed file size is 10MB.",
+                job_description,
+            )
+
+        # ── Step 2: Enforce mandatory Job Description ──────────────────────
+        if not job_description:
+            _cleanup_temp_upload(uploaded_file)
+            return _render_home_with_error(
+                request,
+                "Target Job Description is required. Please paste the job description before analyzing.",
+                job_description,
+            )
+
+        if len(job_description) < 30:
+            _cleanup_temp_upload(uploaded_file)
+            return _render_home_with_error(
+                request,
+                "Job Description is too short (minimum 30 characters required for accurate matching).",
+                job_description,
+            )
+
+        # ── Step 3: Extract text & verify document is actually a resume ────
+        extraction_result = extract_resume_text(uploaded_file, filename=uploaded_file.name)
+        if not extraction_result.get("success"):
+            _cleanup_temp_upload(uploaded_file)
+            return _render_home_with_error(
+                request,
+                INVALID_RESUME_MESSAGE,
+                job_description,
+            )
+
+        resume_text = extraction_result["text"]
+        is_valid, _validation_msg = validate_is_resume(resume_text)
+        if not is_valid:
+            _cleanup_temp_upload(uploaded_file)
+            return _render_home_with_error(
+                request,
+                INVALID_RESUME_MESSAGE,
+                job_description,
+            )
+
+        # Reset file pointer after extraction before saving to media storage
+        if hasattr(uploaded_file, "seek"):
+            uploaded_file.seek(0)
+
+        # ── Step 4: Persist record and run Hybrid ATS + Dual-RAG Pipeline ──
         resume = Resume.objects.create(
             file=uploaded_file,
             filename=uploaded_file.name,
-            status='processing'
+            job_description=job_description,
+            extracted_text=resume_text,
+            status="processing",
         )
-        
+
         try:
-            # ── Step 3: Extract text from PDF ─────────────────────────────
-            extraction_result = extract_resume_text(resume.file)
-            
-            if not extraction_result['success']:
-                raise ValueError(f"Failed to extract text: {extraction_result.get('error', 'Unknown error')}")
-            
-            resume_text = extraction_result['text']
-            resume.extracted_text = resume_text
-            
-            # ── Step 4: Analyze skills ─────────────────────────────────────
-            skills_data = detect_skills(resume_text)
+            skills_comparison = compare_resume_and_jd_skills(resume_text, job_description)
             sections_data = detect_resume_sections(resume_text)
-            
-            resume.skills_found = json.dumps(skills_data['all_skills'])
-            
-            # ── Step 5: Calculate ATS score ────────────────────────────────
-            ats_result = calculate_ats_score(resume_text, skills_data, sections_data)
-            resume.ats_score = ats_result['total_score']
+            resume.skills_found = json.dumps(
+                skills_comparison["resume_skills_data"]["all_skills"]
+            )
+
+            ats_result = calculate_ats_score(
+                resume_text=resume_text,
+                job_description=job_description,
+                skills_comparison=skills_comparison,
+                sections_data=sections_data,
+            )
+
+            resume.ats_score = ats_result["total_score"]
+            resume.jd_match_score = ats_result["jd_match_score"]
+            resume.keyword_overlap_score = ats_result["keyword_overlap_score"]
+            resume.role_match_score = ats_result["role_match_score"]
+            resume.formatting_score = ats_result["formatting_score"]
             resume.ats_breakdown = json.dumps(ats_result)
-            
-            # ── Step 6: Build RAG Pipeline ─────────────────────────────────
-            rag = ResumeRAGPipeline(resume_text)
-            
-            # ── Step 7: Generate AI suggestions ───────────────────────────
-            suggestions = generate_resume_suggestions(
-                resume_text,
-                skills_data['all_skills'],
-                ats_result['total_score'],
-                rag_pipeline=rag
+
+            skill_gaps_payload = {
+                "matched_skills": ats_result["matched_skills"],
+                "missing_skills": ats_result["missing_skills"],
+                "missing_skills_detailed": ats_result["missing_skills_detailed"],
+                "matched_keywords": ats_result["matched_keywords"],
+                "missing_keywords": ats_result["missing_keywords"],
+                "skill_overlap_pct": skills_comparison["skill_overlap_pct"],
+                "extra_resume_skills": skills_comparison["extra_resume_skills"],
+            }
+            resume.skill_gaps = json.dumps(skill_gaps_payload)
+
+            rag = DualContextRAGPipeline(resume_text, job_description)
+            coaching = generate_jd_tailored_coaching(
+                resume_text=resume_text,
+                job_description=job_description,
+                ats_result=ats_result,
+                skill_comparison=skills_comparison,
+                rag_pipeline=rag,
             )
-            resume.ai_suggestions = suggestions
-            
-            # ── Step 8: Generate interview questions ───────────────────────
-            interview_qs = generate_interview_questions(
-                resume_text,
-                skills_data['all_skills'],
-                rag_pipeline=rag
+
+            resume.resume_upgrades = json.dumps(coaching)
+            resume.ai_suggestions = coaching.get("markdown_summary", "")
+            resume.status = "completed"
+            resume.save()
+
+            return redirect("results", pk=resume.pk)
+
+        except Exception as exc:
+            if resume.file and os.path.exists(resume.file.path):
+                try:
+                    os.remove(resume.file.path)
+                except OSError:
+                    pass
+            resume.status = "failed"
+            resume.error_message = str(exc)
+            resume.save()
+            return _render_home_with_error(
+                request,
+                f"Analysis failed unexpectedly: {exc}",
+                job_description,
             )
-            resume.interview_questions = json.dumps(interview_qs)
-            
-            # ── Step 9: Mark as complete ───────────────────────────────────
-            resume.status = 'completed'
-            resume.save()
-            
-            return redirect('results', pk=resume.pk)
-        
-        except Exception as e:
-            resume.status = 'failed'
-            resume.error_message = str(e)
-            resume.save()
-            messages.error(request, f'Analysis failed: {str(e)}')
-            return redirect('home')
-    
-    # GET: Show upload form with recent analyses
-    recent_resumes = Resume.objects.filter(status='completed').order_by('-uploaded_at')[:5]
-    return render(request, 'analyzer/home.html', {'recent_resumes': recent_resumes})
+
+    recent_resumes = Resume.objects.filter(status="completed").order_by("-uploaded_at")[:5]
+    return render(request, "analyzer/home.html", {"recent_resumes": recent_resumes})
 
 
 def results(request, pk):
-    """
-    Results page: Display full analysis for a resume.
-    """
+    """Display ordered, tabbed v2.0 analysis report for a resume vs. target JD."""
     resume = get_object_or_404(Resume, pk=pk)
-    
-    # Parse stored JSON data
+
     skills_list = resume.get_skills_list()
     ats_data = resume.get_ats_breakdown()
-    interview_qs = resume.get_interview_questions()
-    
-    # Get missing skills suggestions
-    missing_skills = get_missing_skills_suggestions(skills_list)
-    
-    # Organize skills by category for display
-    from .skill_analyzer import detect_skills
-    if resume.extracted_text:
-        skills_detailed = detect_skills(resume.extracted_text)
-    else:
-        skills_detailed = {'by_category': {}, 'all_skills': skills_list}
-    
-    # Check if AI was used (Gemini configured)
-    ai_configured = bool(os.getenv('GEMINI_API_KEY', ''))
-    
+    skill_gaps = resume.get_skill_gaps()
+    upgrades = resume.get_resume_upgrades()
+
+    # Graceful compatibility with pre-v2 database entries
+    jd_match_score = resume.jd_match_score or ats_data.get("jd_match_score", 0.0)
+    formatting_score = resume.formatting_score or ats_data.get("formatting_score", 0.0)
+    keyword_overlap_score = resume.keyword_overlap_score or ats_data.get("keyword_overlap_score", 0.0)
+    role_match_score = resume.role_match_score or ats_data.get("role_match_score", 0.0)
+
+    matched_skills = skill_gaps.get("matched_skills", ats_data.get("matched_skills", []))
+    missing_skills_detailed = skill_gaps.get(
+        "missing_skills_detailed", ats_data.get("missing_skills_detailed", [])
+    )
+    missing_skills = skill_gaps.get("missing_skills", ats_data.get("missing_skills", []))
+
+    verdict = upgrades.get("role_fit_verdict", {})
+    critical_skill_gaps = upgrades.get("critical_skill_gaps", [])
+    targeted_upgrades = upgrades.get("targeted_upgrades", [])
+    bullet_rewrites = upgrades.get("bullet_rewrites", [])
+    ai_generated = upgrades.get("ai_generated", False)
+
+    # Calculate percentages for visual progress bars
+    jd_pct = round((jd_match_score / 70.0) * 100, 1) if jd_match_score else 0
+    fmt_pct = round((formatting_score / 30.0) * 100, 1) if formatting_score else 0
+    kw_pct = round((keyword_overlap_score / 45.0) * 100, 1) if keyword_overlap_score else 0
+    role_pct = round((role_match_score / 25.0) * 100, 1) if role_match_score else 0
+
+    file_ext = os.path.splitext(resume.filename.lower())[1].lstrip(".").upper() or "FILE"
+
     context = {
-        'resume': resume,
-        'skills_list': skills_list,
-        'skills_by_category': skills_detailed.get('by_category', {}),
-        'ats_data': ats_data,
-        'interview_questions': interview_qs,
-        'missing_skills': missing_skills,
-        'ai_configured': ai_configured,
-        'ats_score': resume.ats_score,
-        'ats_grade': ats_data.get('grade', 'N/A'),
-        'ats_label': ats_data.get('grade_label', ''),
+        "resume": resume,
+        "file_ext": file_ext,
+        "skills_list": skills_list,
+        "ats_data": ats_data,
+        "ats_score": resume.ats_score,
+        "ats_grade": ats_data.get("grade", "N/A"),
+        "ats_label": ats_data.get("grade_label", "Analysis Report"),
+        "overall_feedback": ats_data.get("overall_feedback", ""),
+        "jd_match_score": jd_match_score,
+        "formatting_score": formatting_score,
+        "keyword_overlap_score": keyword_overlap_score,
+        "role_match_score": role_match_score,
+        "jd_pct": jd_pct,
+        "fmt_pct": fmt_pct,
+        "kw_pct": kw_pct,
+        "role_pct": role_pct,
+        "breakdown": ats_data.get("breakdown", {}),
+        "matched_skills": matched_skills,
+        "missing_skills": missing_skills,
+        "missing_skills_detailed": missing_skills_detailed,
+        "matched_keywords": skill_gaps.get("matched_keywords", []),
+        "missing_keywords": skill_gaps.get("missing_keywords", []),
+        "skill_overlap_pct": skill_gaps.get("skill_overlap_pct", 0),
+        "verdict": verdict,
+        "critical_skill_gaps": critical_skill_gaps,
+        "targeted_upgrades": targeted_upgrades,
+        "bullet_rewrites": bullet_rewrites,
+        "ai_generated": ai_generated,
+        "ai_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
     }
-    
-    return render(request, 'analyzer/results.html', context)
+
+    return render(request, "analyzer/results.html", context)
 
 
 def history(request):
-    """Show all previously analyzed resumes."""
-    resumes = Resume.objects.all().order_by('-uploaded_at')
-    return render(request, 'analyzer/history.html', {'resumes': resumes})
+    """Show all previously analyzed resumes in a clean Google Material table."""
+    resumes = Resume.objects.all().order_by("-uploaded_at")
+    return render(request, "analyzer/history.html", {"resumes": resumes})
 
 
 def delete_resume(request, pk):
-    """Delete a resume analysis."""
+    """Delete a resume analysis and remove its uploaded file."""
     resume = get_object_or_404(Resume, pk=pk)
-    if request.method == 'POST':
-        # Delete the file too
-        if resume.file and os.path.exists(resume.file.path):
-            os.remove(resume.file.path)
+    if request.method == "POST":
+        if resume.file:
+            try:
+                if os.path.exists(resume.file.path):
+                    os.remove(resume.file.path)
+            except Exception:
+                pass
         resume.delete()
-        messages.success(request, 'Resume deleted successfully.')
-    return redirect('history')
+        messages.success(request, "Resume report deleted successfully.")
+    return redirect("history")
 
 
 def api_rag_query(request, pk):
-    """
-    API endpoint: Query the RAG pipeline for a resume.
-    Used for interactive Q&A about a resume.
-    
-    POST: { "query": "What are this person's Python skills?" }
-    Response: { "context": "...", "chunks_used": 3 }
-    """
-    if request.method != 'POST':
-        return JsonResponse({'error': 'POST required'}, status=405)
-    
+    """Query the Dual-Source RAG pipeline (Resume + JD) for a resume."""
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+
     resume = get_object_or_404(Resume, pk=pk)
-    
+
     try:
         data = json.loads(request.body)
-        query = data.get('query', '').strip()
-        
+        query = data.get("query", "").strip()
+
         if not query:
-            return JsonResponse({'error': 'Query required'}, status=400)
-        
+            return JsonResponse({"error": "Query required"}, status=400)
+
         if not resume.extracted_text:
-            return JsonResponse({'error': 'No text extracted from resume'}, status=400)
-        
-        # Build RAG pipeline and query
-        rag = ResumeRAGPipeline(resume.extracted_text)
+            return JsonResponse({"error": "No text extracted from resume"}, status=400)
+
+        rag = DualContextRAGPipeline(resume.extracted_text, resume.job_description)
         context = rag.get_context_for_query(query)
         pipeline_info = rag.get_pipeline_info()
-        
+
         return JsonResponse({
-            'context': context,
-            'pipeline_info': pipeline_info,
-            'query': query
+            "context": context,
+            "pipeline_info": pipeline_info,
+            "query": query,
         })
-    
+
     except json.JSONDecodeError:
-        return JsonResponse({'error': 'Invalid JSON'}, status=400)
-    except Exception as e:
-        return JsonResponse({'error': str(e)}, status=500)
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+    except Exception as exc:
+        return JsonResponse({"error": str(exc)}, status=500)
